@@ -16,6 +16,7 @@ import threading
 import time
 from typing import Dict, List, Set, Tuple
 
+from dlrover.python.common.constants import NodeType
 from dlrover.python.common.log import default_logger as logger
 from dlrover.python.common.node import Node
 
@@ -86,32 +87,44 @@ class SyncService(object):
 
     def remove_exited_worker_sync(self, worker_type, worker_id):
         worker = (worker_type, worker_id)
-        for sync_name in self._sync_objs_target:
-            if worker in self._sync_objs_target[sync_name]:
-                self._sync_objs_target[sync_name].remove(worker)
+        with self._lock:
+            for sync_name, pending in self._sync_objs_target.items():
+                if worker not in pending:
+                    continue
+                pending.remove(worker)
                 logger.info(
                     "{} not running, removed from {}. Remaining {}".format(
-                        worker,
-                        sync_name,
-                        self._sync_objs_target[sync_name],
+                        worker, sync_name, pending
                     )
                 )
-                if len(self._sync_objs_target[sync_name]) == 0:
+                if not pending:
+                    self._sync_start_time.pop(sync_name, None)
                     logger.info("Worker sync {} done.".format(sync_name))
 
     def delete_sync_timeout_worker(self):
         while True:
-            timeout_syncs = []
             timeout_workers = set()
             with self._lock:
-                for sync_name, start_time in self._sync_start_time.items():
-                    if time.time() - start_time > self.timeout:
-                        timeout_syncs.append(sync_name)
-                        for worker in self._sync_objs_target[sync_name]:
-                            self._sync_objs_target[sync_name].remove(worker)
-                            timeout_workers.add(worker)
+                now = time.time()
+                for name, start in list(self._sync_start_time.items()):
+                    if now - start <= self.timeout:
+                        continue
+                    pending = self._sync_objs_target[name]
+                    # Chiefs can share IDs with workers. remove_worker only
+                    # addresses the worker pool.
+                    timeout_workers.update(
+                        node_id
+                        for kind, node_id in pending
+                        if kind == NodeType.WORKER
+                    )
+                    pending.clear()
+                    del self._sync_start_time[name]
 
-            for worker in timeout_workers:
-                logger.info("Remove timeout worker {}".format(worker))
-                self._job_manager.remove_worker(worker)
+            for worker_id in timeout_workers:
+                try:
+                    self._job_manager.remove_worker(worker_id)
+                except Exception:
+                    logger.exception(
+                        "Failed to remove timed-out worker %s", worker_id
+                    )
             time.sleep(15)
