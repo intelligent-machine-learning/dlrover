@@ -163,7 +163,10 @@ def reduce_timeout_pending_node_resource(node: Node):
             pending_timeout,
             new_memory,
         )
-    return True
+    return (
+        node.config_resource.cpu < original_cpu
+        or node.config_resource.memory < original_memory
+    )
 
 
 def skip_pending_judgement(strategy) -> bool:
