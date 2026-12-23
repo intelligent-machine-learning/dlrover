@@ -19,6 +19,7 @@ from dlrover.python.elastic_agent.monitor.resource import (
     get_hpu_stats,
     get_gpu_stats,
     get_metaxgpu_stats,
+    get_iluvatargpu_stats,
 )
 
 
@@ -115,6 +116,40 @@ class ResourceTest(unittest.TestCase):
 
             mock_pymxsml.mxSmlExDeviceGetCount.side_effect = Exception()
             self.assertEqual(get_metaxgpu_stats(), [])
+
+    def test_get_iluvatargpu_stats_without_ixsmi(self):
+        with patch(
+            "dlrover.python.elastic_agent.monitor.resource.subprocess.run",
+            side_effect=FileNotFoundError(),
+        ):
+            self.assertEqual(get_iluvatargpu_stats(), [])
+
+    def test_get_iluvatargpu_stats_with_mock_ixsmi(self):
+        mock_result = MagicMock()
+        mock_result.returncode = 0
+        mock_result.stdout = "0, 32768, 29328, 10\n1, 32768, 31132, 20\n"
+        with patch(
+            "dlrover.python.elastic_agent.monitor.resource.subprocess.run",
+            return_value=mock_result,
+        ):
+            gpu_stats = get_iluvatargpu_stats()
+            self.assertEqual(len(gpu_stats), 2)
+            self.assertEqual(gpu_stats[0].index, 0)
+            self.assertEqual(gpu_stats[0].total_memory_mb, 32768)
+            self.assertEqual(gpu_stats[0].used_memory_mb, 29328)
+            self.assertEqual(gpu_stats[0].gpu_utilization, 10)
+            self.assertEqual(gpu_stats[1].index, 1)
+
+            # filter by requested gpu index
+            self.assertEqual(len(get_iluvatargpu_stats(gpus=[1])), 1)
+
+        mock_result.returncode = 1
+        mock_result.stderr = "boom"
+        with patch(
+            "dlrover.python.elastic_agent.monitor.resource.subprocess.run",
+            return_value=mock_result,
+        ):
+            self.assertEqual(get_iluvatargpu_stats(), [])
 
     def test_get_hpu_stats_with_mock_acl(self):
         mock_acl = MagicMock()

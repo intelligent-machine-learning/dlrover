@@ -149,6 +149,48 @@ def get_metaxgpu_numa_node(rank):
             return int(f.read().strip())
 
 
+def get_iluvatargpu_pci_bus(rank):
+    """
+    get iluvatar-gpu pci bus info in BDF format
+
+    Args:
+        rank: gpu rank number
+
+    Returns:
+        gpu pci bus info, None if failed
+    """
+    """ e.g.
+    00000000:01:00.0 -> 0000:01:00.0
+    """
+    cmd = [
+        "ixsmi",
+        "--query-gpu=pci.bus_id",
+        "-i",
+        "{}".format(rank),
+        "--format=csv,noheader",
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode == 0:
+        return result.stdout.lower().strip()[4:]
+
+
+def get_iluvatargpu_numa_node(rank):
+    """
+    get iluvatar-gpu device nearest numa node
+
+    Args:
+        rank: gpu rank number
+
+    Returns:
+        numa node number, None if failed
+    """
+    bus = get_iluvatargpu_pci_bus(rank)
+    if bus is not None:
+        path = r"/sys/bus/pci/devices/{}/numa_node".format(bus)
+        with open(path, "r") as f:
+            return int(f.read().strip())
+
+
 def parse_cpulist(cpulist):
     """
 
@@ -202,6 +244,29 @@ def get_metaxgpu_affinity(rank):
     """
     try:
         node = get_metaxgpu_numa_node(rank)
+        if node is not None:
+            with open(f"/sys/devices/system/node/node{node}/cpulist") as f:
+                return parse_cpulist(f.read().strip())
+    except ValueError as e:
+        logger.warning(f"get numa affinity value error: {e}")
+    except OSError as e:
+        logger.warning(f"get numa affinity os error: {e}")
+    except Exception as e:
+        logger.warning(f"get numa affinity unexpected error: {e}")
+
+
+def get_iluvatargpu_affinity(rank):
+    """
+    get iluvatar-gpu numa-affinity cpuset
+
+    Args:
+        rank: gpu rank
+
+    Returns:
+        cpu set
+    """
+    try:
+        node = get_iluvatargpu_numa_node(rank)
         if node is not None:
             with open(f"/sys/devices/system/node/node{node}/cpulist") as f:
                 return parse_cpulist(f.read().strip())

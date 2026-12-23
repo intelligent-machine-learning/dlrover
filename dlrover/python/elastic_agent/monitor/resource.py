@@ -12,6 +12,7 @@
 # limitations under the License.
 
 import os
+import subprocess
 import threading
 import time
 
@@ -216,6 +217,58 @@ def get_metaxgpu_stats(gpus=[]):
             pass
 
 
+def get_iluvatargpu_stats(gpus=[]):
+    """Get the used iluvatar gpu info of the container.
+
+    Iluvatar GPUs are queried through the ``ixsmi`` CLI since there is no
+    stable python binding shipped with the Corex SDK. Memory is reported in
+    MiB and utilization in percent, matching the ``GPUStats`` contract.
+    """
+
+    query = "index,memory.total,memory.used,utilization.gpu"
+    cmd = [
+        "ixsmi",
+        "--query-gpu={}".format(query),
+        "--format=csv,noheader,nounits",
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True)
+    except FileNotFoundError:
+        logger.warning("No ixsmi is available, skip getting gpu stats.")
+        return []
+
+    if result.returncode != 0:
+        logger.warning(
+            f"Got unexpected error when getting gpu stats: {result.stderr}"
+        )
+        return []
+
+    try:
+        gpu_stats: list[GPUStats] = []
+        wanted = set(gpus)
+        for line in result.stdout.strip().splitlines():
+            if not line.strip():
+                continue
+            index, total_memory, used_memory, gpu_utilization = [
+                field.strip() for field in line.split(",")
+            ]
+            index = int(index)
+            if wanted and index not in wanted:
+                continue
+            gpu_stats.append(
+                GPUStats(
+                    index=index,
+                    total_memory_mb=float(total_memory),
+                    used_memory_mb=float(used_memory),
+                    gpu_utilization=float(gpu_utilization),
+                )
+            )
+        return gpu_stats
+    except Exception as e:
+        logger.warning(f"Got unexpected error when getting gpu stats: {e}")
+        return []
+
+
 class ResourceMonitor(Singleton):
     def __init__(self, gpu_type: str = Accelerators.NVIDIA_GPU):
         """
@@ -266,6 +319,8 @@ class ResourceMonitor(Singleton):
             self._gpu_stats = get_hpu_stats()
         elif self._gpu_type == Accelerators.METAX_GPU:
             self._gpu_stats = get_metaxgpu_stats()
+        elif self._gpu_type == Accelerators.ILUVATAR_GPU:
+            self._gpu_stats = get_iluvatargpu_stats()
         else:
             # not supported for others
             pass

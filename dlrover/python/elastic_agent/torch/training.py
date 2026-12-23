@@ -65,6 +65,7 @@ from dlrover.python.elastic_agent.monitor.resource import (
     get_gpu_stats,
     get_hpu_stats,
     get_metaxgpu_stats,
+    get_iluvatargpu_stats,
     get_used_cpu,
     get_used_memory,
     get_used_disk,
@@ -126,6 +127,7 @@ from dlrover.python.util.numa_util import (
     get_gpu_affinity,
     get_npu_affinity,
     get_metaxgpu_affinity,
+    get_iluvatargpu_affinity,
 )
 from dlrover.python.util.time_util import timestamp_diff_in_seconds
 from dlrover.trainer.torch.utils import (
@@ -359,6 +361,8 @@ class ElasticLaunchConfig(LaunchConfig):
             self.accelerator = Accelerators.ASCEND_NPU
         elif "MetaX" in device:
             self.accelerator = Accelerators.METAX_GPU
+        elif "Iluvatar" in device:
+            self.accelerator = Accelerators.ILUVATAR_GPU
         elif "mthreads" in device:
             self.accelerator = Accelerators.MTHREADS_GPU
         logger.info(
@@ -734,6 +738,10 @@ class ElasticTrainingAgent(LocalElasticAgent):
                     self._rank_cpu_affinity[rank] = get_npu_affinity(rank)
                 elif self._config.accelerator == Accelerators.METAX_GPU:
                     self._rank_cpu_affinity[rank] = get_metaxgpu_affinity(rank)
+                elif self._config.accelerator == Accelerators.ILUVATAR_GPU:
+                    self._rank_cpu_affinity[rank] = get_iluvatargpu_affinity(
+                        rank
+                    )
                 else:
                     self._rank_cpu_affinity[rank] = get_gpu_affinity(rank)
                 logger.info(
@@ -1372,6 +1380,7 @@ class ElasticTrainingAgent(LocalElasticAgent):
             in (
                 Accelerators.NVIDIA_GPU,
                 Accelerators.METAX_GPU,
+                Accelerators.ILUVATAR_GPU,
             )
         ):
             os.environ["DLROVER_ACCELERATOR_TYPE"] = self._config.accelerator
@@ -2526,6 +2535,8 @@ def _check_device(config: ElasticLaunchConfig):
         device_stats = get_hpu_stats()
     elif config.accelerator == Accelerators.METAX_GPU:
         device_stats = get_metaxgpu_stats()
+    elif config.accelerator == Accelerators.ILUVATAR_GPU:
+        device_stats = get_iluvatargpu_stats()
     else:
         logger.debug(
             f"Device type {config.accelerator} is not supported for checking."
@@ -2570,6 +2581,7 @@ def run_network_check(config: ElasticLaunchConfig, entrypoint):
     if config.accelerator in (
         Accelerators.NVIDIA_GPU,
         Accelerators.METAX_GPU,
+        Accelerators.ILUVATAR_GPU,
     ):
         cmd_args = ["-m", "dlrover.trainer.torch.node_check.nvidia_gpu"]
     elif config.accelerator == Accelerators.ASCEND_NPU:

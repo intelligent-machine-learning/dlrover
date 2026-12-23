@@ -503,6 +503,7 @@ class Accelerators(object):
     ASCEND_NPU = "ascend-npu"
     MTHREADS_GPU = "mthreads.com/gpu"
     METAX_GPU = "metax-tech.com/gpu"
+    ILUVATAR_GPU = "iluvatar.ai/gpu"
     GENERIC_CPU = "cpu"
 
 
