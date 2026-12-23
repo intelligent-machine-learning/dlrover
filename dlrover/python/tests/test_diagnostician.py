@@ -1208,3 +1208,33 @@ class DiagnosticianTest(unittest.TestCase):
             diagnostician._check_tensor_drop_zero(29)[0],
             DiagnosisResult.DIAG_HANG,
         )
+
+    def test_iluvatar_gpu_tensor_drop_zero(self):
+        metric_context = JobMetricContext.singleton_instance()
+        args = K8sJobArgs(PlatformType.KUBERNETES, "default", "test")
+        args.xpu_type = Accelerators.ILUVATAR_GPU
+        mgr = DiagnosisMaster(job_args=args)
+        diagnostician = TrainingHangDiagnostician(args, mgr)
+        metric_context.clear_node_metrics()
+
+        job_metrics = {}
+        metric = GpuNodeMetric()
+        for i in range(8):
+            metric.node_metrics[i] = GpuMetric()
+            metric.node_metrics[i].set_metric(GpuMetricEnum.GPU_FREE_MEM, 0)
+            metric.node_metrics[i].set_metric(GpuMetricEnum.GPU_USED_MEM, 80)
+            metric.node_metrics[i].set_metric(GpuMetricEnum.GPU_UTIL, 99.5)
+            metric.node_metrics[i].set_metric(
+                GpuMetricEnum.GPU_TENSOR_UTIL, 0.0002
+            )
+        metric.update_avg_metrics()
+        job_metrics["worker-1"] = copy.deepcopy(metric)
+
+        ts = int(datetime.now().timestamp())
+        for _ in range(30):
+            ts = ts + 60
+            metric_context.add_node_metrics(ts, job_metrics)
+        self.assertEqual(
+            diagnostician._check_tensor_drop_zero(10)[0],
+            DiagnosisResult.DIAG_HANG,
+        )

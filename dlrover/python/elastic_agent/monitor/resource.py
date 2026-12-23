@@ -217,13 +217,8 @@ def get_metaxgpu_stats(gpus=[]):
             pass
 
 
-def get_iluvatargpu_stats(gpus=[]):
-    """Get the used iluvatar gpu info of the container.
-
-    Iluvatar GPUs are queried through the ``ixsmi`` CLI since there is no
-    stable python binding shipped with the Corex SDK. Memory is reported in
-    MiB and utilization in percent, matching the ``GPUStats`` contract.
-    """
+def _get_iluvatargpu_stats_from_ixsmi(gpus=[]):
+    """Collect Iluvatar GPU stats by parsing ``ixsmi`` CSV output."""
 
     query = "index,memory.total,memory.used,utilization.gpu"
     cmd = [
@@ -267,6 +262,20 @@ def get_iluvatargpu_stats(gpus=[]):
     except Exception as e:
         logger.warning(f"Got unexpected error when getting gpu stats: {e}")
         return []
+
+
+def get_iluvatargpu_stats(gpus=[]):
+    """Get the used iluvatar gpu info of the container.
+
+    Corex ships a pynvml-compatible binding, so the NVIDIA collector is
+    tried first. ``ixsmi`` is used when pynvml is missing or returns no
+    devices, which keeps stats available in minimal environments.
+    """
+
+    gpu_stats = get_gpu_stats(gpus)
+    if gpu_stats:
+        return gpu_stats
+    return _get_iluvatargpu_stats_from_ixsmi(gpus)
 
 
 class ResourceMonitor(Singleton):

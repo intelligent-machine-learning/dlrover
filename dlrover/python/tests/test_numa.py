@@ -188,6 +188,11 @@ class NUMAUtilTest(unittest.TestCase):
                 result = get_iluvatargpu_affinity(0)
                 self.assertIsNone(result)
 
+    def test_get_iluvatargpu_pci_bus_missing_ixsmi(self):
+        with patch("subprocess.run", side_effect=FileNotFoundError()):
+            result = get_iluvatargpu_pci_bus(0)
+            self.assertIsNone(result)
+
 
 if __name__ == "__main__":
     unittest.main()

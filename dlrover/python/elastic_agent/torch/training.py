@@ -293,7 +293,7 @@ class ElasticLaunchConfig(LaunchConfig):
         save_at_breakpoint: indicate if save the checkpoint from the shared
             memory into the disk after a failure occurs.
         accelerator: the type of accelerator processor like nvidia.com/gpu,
-            ascend-npu.
+            ascend-npu, iluvatar.com/gpu.
         training_log_file: the training log file of this training job
         failure_node_errors: the error information that indicate the node
             is a failure node
@@ -1952,6 +1952,8 @@ class ElasticTrainingAgent(LocalElasticAgent):
                 gpu_metric = get_gpu_stats()
             elif self._config.accelerator == Accelerators.ASCEND_NPU:
                 gpu_metric = get_hpu_stats()
+            elif self._config.accelerator == Accelerators.ILUVATAR_GPU:
+                gpu_metric = get_iluvatargpu_stats()
             total_node_metric["gpu"] = gpu_metric
 
         except Exception as e:

@@ -319,7 +319,10 @@ class TrainingHangDiagnostician(Diagnostician):
             metrics = _metric_context.backtrace_avg_metrics(
                 NpuMetricEnum.NPU_UTIL, duration
             )
-        elif self._job_args.xpu_type is Accelerators.NVIDIA_GPU:
+        elif self._job_args.xpu_type in (
+            Accelerators.NVIDIA_GPU,
+            Accelerators.ILUVATAR_GPU,
+        ):
             metrics = _metric_context.backtrace_avg_metrics(
                 GpuMetricEnum.GPU_TENSOR_UTIL, duration
             )

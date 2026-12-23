@@ -18,7 +18,7 @@
 if [ "${DLROVER_ACCELERATOR_TYPE}" = "metax-tech.com/gpu" ]; then
   BUS_ID=$(mx-smi -i  "${LOCAL_RANK}"  --show-pcie | grep "GPU#" | awk '{print $3}')
   BUS_ID=${BUS_ID,,}
-elif [ "${DLROVER_ACCELERATOR_TYPE}" = "iluvatar.ai/gpu" ]; then
+elif [ "${DLROVER_ACCELERATOR_TYPE}" = "iluvatar.com/gpu" ]; then
   BUS_ID=$(ixsmi --query-gpu=pci.bus_id -i "${LOCAL_RANK}" --format=csv,noheader)
   BUS_ID=${BUS_ID,,}
   BUS_ID=${BUS_ID:4}

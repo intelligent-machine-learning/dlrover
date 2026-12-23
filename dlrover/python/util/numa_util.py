@@ -72,12 +72,13 @@ def get_npu_numa_node(rank):
             return int(f.read().strip())
 
 
-def get_gpu_pci_bus(rank):
+def get_gpu_pci_bus(rank, smi_bin="nvidia-smi"):
     """
     get GPU pci bus info in BDF format
 
     Args:
         rank: GPU rank number
+        smi_bin: vendor SMI tool that supports nvidia-smi style query
 
     Returns:
         GPU pci bus info, None if failed
@@ -86,32 +87,41 @@ def get_gpu_pci_bus(rank):
     00000000:18:00.0
     """
     cmd = [
-        "nvidia-smi",
+        smi_bin,
         "--query-gpu=pci.bus_id",
         "-i",
         "{}".format(rank),
         "--format=csv,noheader",
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True)
+    except FileNotFoundError:
+        logger.warning(f"No {smi_bin} is available, skip getting pci bus.")
+        return None
     if result.returncode == 0:
         return result.stdout.lower().strip()[4:]
 
 
-def get_gpu_numa_node(rank):
+def _numa_node_from_pci_bus(bus):
+    if bus is None:
+        return None
+    path = r"/sys/bus/pci/devices/{}/numa_node".format(bus)
+    with open(path, "r") as f:
+        return int(f.read().strip())
+
+
+def get_gpu_numa_node(rank, smi_bin="nvidia-smi"):
     """
     get GPU device nearest numa node
 
     Args:
         rank: GPU rank number
+        smi_bin: vendor SMI tool that supports nvidia-smi style query
 
     Returns:
         numa node number, None if failed
     """
-    bus = get_gpu_pci_bus(rank)
-    if bus is not None:
-        path = r"/sys/bus/pci/devices/{}/numa_node".format(bus)
-        with open(path, "r") as f:
-            return int(f.read().strip())
+    return _numa_node_from_pci_bus(get_gpu_pci_bus(rank, smi_bin=smi_bin))
 
 
 def get_metaxgpu_pci_bus(rank):
@@ -159,19 +169,7 @@ def get_iluvatargpu_pci_bus(rank):
     Returns:
         gpu pci bus info, None if failed
     """
-    """ e.g.
-    00000000:01:00.0 -> 0000:01:00.0
-    """
-    cmd = [
-        "ixsmi",
-        "--query-gpu=pci.bus_id",
-        "-i",
-        "{}".format(rank),
-        "--format=csv,noheader",
-    ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    if result.returncode == 0:
-        return result.stdout.lower().strip()[4:]
+    return get_gpu_pci_bus(rank, smi_bin="ixsmi")
 
 
 def get_iluvatargpu_numa_node(rank):
@@ -184,11 +182,7 @@ def get_iluvatargpu_numa_node(rank):
     Returns:
         numa node number, None if failed
     """
-    bus = get_iluvatargpu_pci_bus(rank)
-    if bus is not None:
-        path = r"/sys/bus/pci/devices/{}/numa_node".format(bus)
-        with open(path, "r") as f:
-            return int(f.read().strip())
+    return _numa_node_from_pci_bus(get_iluvatargpu_pci_bus(rank))
 
 
 def parse_cpulist(cpulist):
@@ -209,6 +203,24 @@ def parse_cpulist(cpulist):
     return all_cpus
 
 
+def _affinity_from_numa_node(node):
+    if node is None:
+        return None
+    with open(f"/sys/devices/system/node/node{node}/cpulist") as f:
+        return parse_cpulist(f.read().strip())
+
+
+def _safe_numa_affinity(get_node, rank):
+    try:
+        return _affinity_from_numa_node(get_node(rank))
+    except ValueError as e:
+        logger.warning(f"get numa affinity value error: {e}")
+    except OSError as e:
+        logger.warning(f"get numa affinity os error: {e}")
+    except Exception as e:
+        logger.warning(f"get numa affinity unexpected error: {e}")
+
+
 def get_gpu_affinity(rank):
     """
     get gpu numa-affinity cpuset
@@ -219,17 +231,7 @@ def get_gpu_affinity(rank):
     Returns:
         cpu set
     """
-    try:
-        node = get_gpu_numa_node(rank)
-        if node is not None:
-            with open(f"/sys/devices/system/node/node{node}/cpulist") as f:
-                return parse_cpulist(f.read().strip())
-    except ValueError as e:
-        logger.warning(f"get numa affinity value error: {e}")
-    except OSError as e:
-        logger.warning(f"get numa affinity os error: {e}")
-    except Exception as e:
-        logger.warning(f"get numa affinity unexpected error: {e}")
+    return _safe_numa_affinity(get_gpu_numa_node, rank)
 
 
 def get_metaxgpu_affinity(rank):
@@ -265,17 +267,7 @@ def get_iluvatargpu_affinity(rank):
     Returns:
         cpu set
     """
-    try:
-        node = get_iluvatargpu_numa_node(rank)
-        if node is not None:
-            with open(f"/sys/devices/system/node/node{node}/cpulist") as f:
-                return parse_cpulist(f.read().strip())
-    except ValueError as e:
-        logger.warning(f"get numa affinity value error: {e}")
-    except OSError as e:
-        logger.warning(f"get numa affinity os error: {e}")
-    except Exception as e:
-        logger.warning(f"get numa affinity unexpected error: {e}")
+    return _safe_numa_affinity(get_iluvatargpu_numa_node, rank)
 
 
 def get_npu_affinity(rank):
