@@ -192,6 +192,7 @@ def parse_args(args):
             Accelerators.ASCEND_NPU,
             Accelerators.MTHREADS_GPU,
             Accelerators.METAX_GPU,
+            Accelerators.ILUVATAR_GPU,
         ],
         help="The type of accelerator chip of the machine.",
     )
