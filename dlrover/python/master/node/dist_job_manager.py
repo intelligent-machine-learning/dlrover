@@ -255,6 +255,20 @@ class DistributedJobManager(JobManager):
         # after an urgent save, so evictions observed within one timeout
         # window afterwards are relaunched without saving again.
         self._eviction_save_finished_at = 0.0
+        # Label-triggered checkpoint state (save_ckpt_on_label): the
+        # last seen value of the checkpoint label per worker-0 pod,
+        # label key -> pod name -> value. The value is compared per pod:
+        # a relaunched worker-0 starts from 0, so the platform can place
+        # the same timestamp on the new pod without being ignored. A
+        # growing value requests an urgent save, which shares the
+        # in-flight slot above with the eviction save (one pending
+        # marker request at a time).
+        self._checkpoint_labels: Dict[str, Dict[str, int]] = {}
+        # The checkpoint label values already reported on the saved
+        # label, label key -> pod name -> value.
+        self._checkpoint_labels_acknowledged: Dict[str, Dict[str, int]] = {}
+        # The worker-0 pod that requested the latest label save.
+        self._checkpoint_pod_name = ""
 
     def _init_topology_rerank(self, job_args: JobArgs):
         """Validate the ``--enable-topology-rerank`` configuration.
@@ -1183,6 +1197,15 @@ class DistributedJobManager(JobManager):
             logger.warning(detail_trace_back)
 
     def _process_event(self, event: NodeEvent):
+        # A growing checkpoint label on the worker-0 pod requests an
+        # urgent save before the event goes on. It is checked on every
+        # converted pod yaml, i.e. on watch events and on the periodic
+        # list re-sync alike.
+        if (
+            event.event_type != NodeEventType.DELETED
+            and getattr(event.node, "checkpoint_label_value", None) is not None
+        ):
+            self._handle_pod_checkpoint(event.node)
         # A pod carrying the configured eviction label is converted
         # into an EVICTION event which bypasses the node
         # state machine: the checkpoint is saved before the pod is
@@ -1647,12 +1670,15 @@ class DistributedJobManager(JobManager):
                 self._eviction_pending.pop(key, None)
             self._relaunch_evicted_node(node)
 
-    def _start_eviction_save_locked(self) -> bool:
+    def _start_eviction_save_locked(
+        self, reason: Optional[str] = None
+    ) -> bool:
         """Publish an urgent-save command for the pending evictions.
 
         Called with `self._eviction_lock` held. Returns False — and the
         caller relaunches directly — when the save channel is not
-        available.
+        available. ``reason`` overrides the eviction reason, e.g. for
+        the label-triggered checkpoint.
         """
         kv = get_master_kv_store()
         save_dir = _dlrover_context.urgent_save_dir
@@ -1666,11 +1692,12 @@ class DistributedJobManager(JobManager):
             return False
         cmd_ts = time.time()
         names = sorted(n.name for n in self._eviction_pending.values())
-        reason = "eviction:" + ",".join(names[:8])
+        if reason is None:
+            reason = "eviction:" + ",".join(names[:8])
         kv.set(KV_CMD_KEY, build_cmd(cmd_ts, save_dir, reason))
         self._eviction_save_ts = cmd_ts
         logger.info(
-            f"Urgent save {cmd_ts} requested for evicted pods {names}, "
+            f"Urgent save {cmd_ts} requested: {reason}, "
             f"save_dir={save_dir}; waiting up to "
             f"{_dlrover_context.eviction_save_timeout}s for the save."
         )
@@ -1708,30 +1735,185 @@ class DistributedJobManager(JobManager):
 
         if status == STATUS_SAVED:
             logger.info(
-                f"Eviction urgent save {cmd_ts} completed at step "
-                f"{(payload or {}).get('step')}; relaunch the evicted "
-                "pods."
+                f"Urgent save {cmd_ts} completed at step "
+                f"{(payload or {}).get('step')}."
             )
         elif status == STATUS_ERROR:
             logger.error(
-                f"Eviction urgent save {cmd_ts} failed: "
-                f"{(payload or {}).get('error')}; relaunch the evicted "
-                "pods anyway."
+                f"Urgent save {cmd_ts} failed: {(payload or {}).get('error')}."
             )
         else:
             logger.error(
-                f"Timeout {timeout}s waiting for the eviction urgent "
-                f"save {cmd_ts}; relaunch the evicted pods anyway."
+                f"Timeout {timeout}s waiting for the urgent save {cmd_ts}."
             )
 
+        ack_value: Optional[int] = None
+        ack_pod_name = ""
         with self._eviction_lock:
             nodes = list(self._eviction_pending.values())
             self._eviction_pending.clear()
             self._eviction_save_ts = 0.0
-            if status == STATUS_SAVED:
+            if status == STATUS_SAVED and nodes:
+                # Only an eviction save opens the window: training
+                # sleeps after it (see the comment on the field). After
+                # a label-triggered checkpoint training keeps running
+                # and the next eviction must save again.
                 self._eviction_save_finished_at = time.time()
+            if status == STATUS_SAVED:
+                ack_value = self._take_checkpoint_ack_locked()
+                if ack_value is not None:
+                    # Fixed under the lock so a relaunch of worker-0
+                    # racing this waiter cannot retarget the patch.
+                    ack_pod_name = self._checkpoint_worker0_pod_name()
+        if ack_value is not None:
+            # Acknowledged before any relaunch: the eviction currently
+            # being handled may replace worker-0 itself.
+            self._patch_checkpoint_saved_label(ack_value, ack_pod_name)
+        if nodes:
+            # Evicted pods are relaunched whatever the save outcome:
+            # the pod is going away regardless.
+            logger.info(
+                f"Relaunch {len(nodes)} evicted pod(s) after the urgent "
+                f"save {cmd_ts} ({status}): "
+                + ",".join(sorted(n.name for n in nodes))
+            )
         for node in nodes:
             self._relaunch_evicted_node(node)
+
+    def _take_checkpoint_ack_locked(self) -> Optional[int]:
+        """Pick the checkpoint label value to acknowledge as saved.
+
+        Called with `self._eviction_lock` held when an urgent save has
+        completed. The completed checkpoint covers the latest checkpoint
+        label value seen so far (a value that grew while the save was in
+        flight is covered by the same save), so that value is reported
+        once on the saved label of the worker-0 pod. None when there is
+        nothing new to acknowledge: the label flow or its saved label
+        is not configured, the label is absent on the pod, or the value
+        was already reported on it.
+        """
+        if not _dlrover_context.save_ckpt_on_label:
+            return None
+        label_key = _dlrover_context.checkpoint_pod_label_key
+        saved_label_key = _dlrover_context.checkpoint_saved_pod_label_key
+        if not label_key or not saved_label_key:
+            return None
+        pod_name = self._checkpoint_worker0_pod_name()
+        value = self._checkpoint_labels.get(label_key, {}).get(pod_name, 0)
+        if value <= 0:
+            return None
+        acknowledged = self._checkpoint_labels_acknowledged.setdefault(
+            label_key, {}
+        )
+        if acknowledged.get(pod_name) == value:
+            return None
+        acknowledged[pod_name] = value
+        return value
+
+    def _checkpoint_worker0_pod_name(self) -> str:
+        """Name of the worker-0 pod to acknowledge.
+
+        The current worker-0 pod is preferred: it may have been
+        relaunched since the request. The requesting pod is the fallback
+        when the job nodes do not list worker-0.
+        """
+        job_node = self.get_job_nodes().get(NodeType.WORKER, {}).get(0)
+        if job_node is not None and job_node.name:
+            return job_node.name
+        return self._checkpoint_pod_name
+
+    def _patch_checkpoint_saved_label(self, value: int, pod_name: str):
+        """Report a completed checkpoint on the saved label of worker-0.
+
+        The label gets the value of the checkpoint label that requested
+        the save, so the platform that set the checkpoint label can tell
+        the request was served by comparing the two labels.
+        """
+        label_key = _dlrover_context.checkpoint_saved_pod_label_key
+        try:
+            self._k8s_client.patch_labels_to_pod(
+                pod_name, {label_key: str(value)}
+            )
+        except Exception as e:
+            # The checkpoint is saved, only its acknowledgement is lost;
+            # forget it so the next completed urgent save reports it
+            # again. The platform can also ask again with a larger
+            # checkpoint label.
+            with self._eviction_lock:
+                acknowledged = self._checkpoint_labels_acknowledged.get(
+                    _dlrover_context.checkpoint_pod_label_key
+                )
+                if acknowledged is not None:
+                    acknowledged.pop(pod_name, None)
+                    if not acknowledged:
+                        del self._checkpoint_labels_acknowledged[
+                            _dlrover_context.checkpoint_pod_label_key
+                        ]
+            logger.error(
+                f"Fail to set the saved label {label_key}={value} on "
+                f"the worker-0 pod {pod_name}: {e}"
+            )
+            return
+        logger.info(
+            f"Checkpoint {value} saved: set the label "
+            f"{label_key}={value} on the worker-0 pod {pod_name}."
+        )
+
+    def _handle_pod_checkpoint(self, node: Node):
+        """Save a checkpoint when the checkpoint label on worker-0 grows.
+
+        The last seen value of the label is kept per pod in ``self.
+        _checkpoint_labels``. The pod yaml arrives on every watch event
+        and on every periodic list re-sync, so an unchanged value would
+        otherwise request a save again and again: only a strictly larger
+        value does. A smaller or equal value, including the absent label
+        (value 0), only updates the record. Training keeps running after
+        the save; unlike the eviction flow nothing is relaunched.
+        """
+        if not _dlrover_context.save_ckpt_on_label:
+            return
+        label_key = _dlrover_context.checkpoint_pod_label_key
+        value = getattr(node, "checkpoint_label_value", None)
+        if not label_key or value is None:
+            return
+        if node.type != NodeType.WORKER or node.id != 0:
+            return
+        if node.status != NodeStatus.RUNNING or node.is_released:
+            logger.info(
+                f"Skip the checkpoint label {label_key}={value} on "
+                f"{node.name} with status {node.status} "
+                f"(released={node.is_released})."
+            )
+            return
+        if job_ctx.is_stopping() or job_ctx.is_restarting():
+            logger.info(
+                f"Skip the checkpoint label {label_key}={value} on "
+                f"{node.name} because the job is stopping or restarting."
+            )
+            return
+
+        with self._eviction_lock:
+            pod_labels = self._checkpoint_labels.setdefault(label_key, {})
+            last_value = pod_labels.get(node.name, 0)
+            pod_labels[node.name] = value
+            self._checkpoint_pod_name = node.name
+            if value <= last_value:
+                return
+            if self._eviction_save_ts > 0:
+                # The in-flight save covers this request.
+                logger.info(
+                    f"Checkpoint label {label_key}={value} on {node.name}"
+                    f" joins the in-flight urgent save "
+                    f"{self._eviction_save_ts}."
+                )
+                return
+            logger.info(
+                f"Checkpoint label {label_key} on {node.name} grew from "
+                f"{last_value} to {value}; request an urgent save."
+            )
+            self._start_eviction_save_locked(
+                reason=f"checkpoint-label:{node.name}={value}"
+            )
 
     def _relaunch_evicted_node(self, node: Node):
         """Relaunch an evicted node and delete its old pod.
