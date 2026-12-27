@@ -19,7 +19,7 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Dict
 from unittest import mock
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, patch, call
 
 from kubernetes import client
 
@@ -2903,3 +2903,548 @@ class PodEvictionSaveTest(unittest.TestCase):
         manager._relaunch_evicted_node(node)
         manager._relaunch_node.assert_not_called()
         manager._k8s_client.delete_pod.assert_not_called()
+
+
+class PodLabelCheckpointTest(unittest.TestCase):
+    """A growing checkpoint label on worker-0 requests an urgent save.
+
+    The save uses the same marker protocol as the eviction save, but
+    training keeps running afterwards: nothing is relaunched. Only the
+    worker-0 pod is watched and only a strictly growing value triggers.
+    """
+
+    _LABEL_KEY = "kubemaker.alipay.com/checkpoint"
+    _SAVED_LABEL_KEY = "kubemaker.alipay.com/checkpoint-saved"
+
+    def setUp(self):
+        import dlrover.python.master.node.dist_job_manager as djm_module
+
+        self._djm = djm_module
+        self._ctx = djm_module._dlrover_context
+        self._saved_ctx = (
+            self._ctx.save_ckpt_on_label,
+            self._ctx.save_ckpt_on_eviction,
+            self._ctx.checkpoint_pod_label_key,
+            getattr(self._ctx, "checkpoint_saved_pod_label_key", ""),
+            self._ctx.eviction_save_timeout,
+            self._ctx.urgent_save_dir,
+        )
+        self._ctx.save_ckpt_on_label = True
+        self._ctx.save_ckpt_on_eviction = False
+        self._ctx.checkpoint_pod_label_key = self._LABEL_KEY
+        self._ctx.checkpoint_saved_pod_label_key = self._SAVED_LABEL_KEY
+        self._ctx.eviction_save_timeout = 0.5
+        self._ctx.urgent_save_dir = "/tmp/ckpt"
+        self._saved_job_ctx = djm_module.job_ctx
+        djm_module.job_ctx = SimpleNamespace(
+            is_stopping=lambda: False,
+            is_restarting=lambda: False,
+        )
+        self.kv = _FakeKVStore()
+        register_master_kv_store(self.kv)
+        self._poll_patch = patch(
+            "dlrover.python.master.node.dist_job_manager"
+            "._EVICTION_SAVE_POLL_INTERVAL_SECONDS",
+            0.01,
+        )
+        self._poll_patch.start()
+
+    def tearDown(self):
+        self._poll_patch.stop()
+        (
+            self._ctx.save_ckpt_on_label,
+            self._ctx.save_ckpt_on_eviction,
+            self._ctx.checkpoint_pod_label_key,
+            self._ctx.checkpoint_saved_pod_label_key,
+            self._ctx.eviction_save_timeout,
+            self._ctx.urgent_save_dir,
+        ) = self._saved_ctx
+        self._djm.job_ctx = self._saved_job_ctx
+        register_master_kv_store(None)
+
+    def _new_manager(self, node_status=NodeStatus.RUNNING):
+        manager = DistributedJobManager.__new__(DistributedJobManager)
+        manager._eviction_lock = threading.Lock()
+        manager._eviction_pending = {}
+        manager._eviction_save_ts = 0.0
+        manager._eviction_save_finished_at = 0.0
+        manager._checkpoint_labels = {}
+        manager._checkpoint_labels_acknowledged = {}
+        manager._checkpoint_pod_name = ""
+        manager._k8s_client = MagicMock()
+        manager._relaunch_node = MagicMock()
+        manager._relaunch_evicted_node = MagicMock()
+        manager._job_context = SimpleNamespace(
+            update_job_node=lambda n: None,
+            update_job_node_by_group=lambda n: None,
+        )
+        node = Node(
+            NodeType.WORKER,
+            0,
+            NodeResource(4, 8192),
+            name="worker-0",
+            status=node_status,
+        )
+        node.checkpoint_label_value = 0
+        manager.get_job_nodes = lambda: {NodeType.WORKER: {0: node}}
+        return manager, node
+
+    def _wait_condition(self, fn, timeout=5.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if fn():
+                return True
+            time.sleep(0.01)
+        return False
+
+    def _wait_idle(self, manager):
+        return self._wait_condition(lambda: manager._eviction_save_ts == 0.0)
+
+    def test_disabled_or_no_label_is_noop(self):
+        self._ctx.save_ckpt_on_label = False
+        manager, node = self._new_manager()
+        node.checkpoint_label_value = 100
+        manager._handle_pod_checkpoint(node)
+        self.assertEqual(manager._checkpoint_labels, {})
+        self.assertEqual(self.kv.store, {})
+
+        self._ctx.save_ckpt_on_label = True
+        self._ctx.checkpoint_pod_label_key = ""
+        manager._handle_pod_checkpoint(node)
+        self.assertEqual(manager._checkpoint_labels, {})
+        self.assertEqual(self.kv.store, {})
+
+    def test_growth_requests_urgent_save_once(self):
+        manager, node = self._new_manager()
+
+        # No label yet (value 0): only the record is created.
+        manager._handle_pod_checkpoint(node)
+        self.assertEqual(
+            manager._checkpoint_labels, {self._LABEL_KEY: {"worker-0": 0}}
+        )
+        self.assertEqual(self.kv.store, {})
+
+        # The label appears with a timestamp: an urgent save is
+        # requested through the marker protocol.
+        node.checkpoint_label_value = 1761500000
+        manager._handle_pod_checkpoint(node)
+        cmd = parse_payload(self.kv.store.get(KV_CMD_KEY))
+        self.assertIsNotNone(cmd)
+        self.assertEqual(cmd["action"], ACTION_SAVE)
+        self.assertEqual(cmd["save_dir"], "/tmp/ckpt")
+        self.assertEqual(
+            cmd["reason"],
+            "checkpoint-label:worker-0=1761500000",
+        )
+        self.assertEqual(manager._eviction_save_ts, cmd["ts"])
+        self.assertEqual(
+            manager._checkpoint_labels,
+            {self._LABEL_KEY: {"worker-0": 1761500000}},
+        )
+        cmd_ts = cmd["ts"]
+
+        # Watch events and the periodic list re-sync re-read the same
+        # pod yaml: an unchanged value must not request another save.
+        manager._handle_pod_checkpoint(node)
+        manager._handle_pod_checkpoint(node)
+        self.assertEqual(manager._eviction_save_ts, cmd_ts)
+        self.assertEqual(
+            parse_payload(self.kv.store.get(KV_CMD_KEY))["ts"],
+            cmd_ts,
+        )
+
+        # Training keeps running: nothing is relaunched, and the
+        # label save does not open the eviction skip-saving window.
+        self.kv.store[result_key(cmd_ts)] = build_result(
+            cmd_ts, STATUS_SAVED, "tracker flipped", step=7
+        )
+        self.assertTrue(self._wait_idle(manager))
+        manager._relaunch_node.assert_not_called()
+        manager._relaunch_evicted_node.assert_not_called()
+        manager._k8s_client.delete_pod.assert_not_called()
+        self.assertEqual(manager._eviction_save_finished_at, 0.0)
+
+        # A later, larger timestamp requests another save.
+        self.kv.store.clear()
+        node.checkpoint_label_value = 1761500900
+        manager._handle_pod_checkpoint(node)
+        cmd = parse_payload(self.kv.store.get(KV_CMD_KEY))
+        self.assertIsNotNone(cmd)
+        self.assertEqual(cmd["reason"], "checkpoint-label:worker-0=1761500900")
+        self.assertTrue(self._wait_idle(manager))
+
+    def test_label_removal_resets_the_record(self):
+        manager, node = self._new_manager()
+        node.checkpoint_label_value = 500
+        manager._handle_pod_checkpoint(node)
+        self.assertEqual(
+            parse_payload(self.kv.store.get(KV_CMD_KEY))["reason"],
+            "checkpoint-label:worker-0=500",
+        )
+        self.assertTrue(self._wait_idle(manager))
+
+        # The label is removed (e.g. worker-0 is relaunched without
+        # it): the record drops to 0 without requesting a save.
+        self.kv.store.clear()
+        node.checkpoint_label_value = 0
+        manager._handle_pod_checkpoint(node)
+        self.assertEqual(
+            manager._checkpoint_labels, {self._LABEL_KEY: {"worker-0": 0}}
+        )
+        self.assertEqual(self.kv.store, {})
+
+        # The same timestamp on the new pod grows from 0 again.
+        self.kv.store.clear()
+        node.checkpoint_label_value = 500
+        manager._handle_pod_checkpoint(node)
+        cmd = parse_payload(self.kv.store.get(KV_CMD_KEY))
+        self.assertIsNotNone(cmd)
+        self.assertEqual(cmd["reason"], "checkpoint-label:worker-0=500")
+        self.assertTrue(self._wait_idle(manager))
+
+    def test_growth_joins_in_flight_save(self):
+        manager, node = self._new_manager()
+        node.checkpoint_label_value = 100
+        manager._handle_pod_checkpoint(node)
+        cmd_ts = manager._eviction_save_ts
+
+        # The label grows again while the first save is in flight: the
+        # pending save covers it, no second command is published.
+        node.checkpoint_label_value = 200
+        manager._handle_pod_checkpoint(node)
+        self.assertEqual(manager._eviction_save_ts, cmd_ts)
+        self.assertEqual(
+            manager._checkpoint_labels, {self._LABEL_KEY: {"worker-0": 200}}
+        )
+        self.assertEqual(
+            parse_payload(self.kv.store.get(KV_CMD_KEY))["ts"], cmd_ts
+        )
+
+        self.assertTrue(self._wait_idle(manager))
+
+    def test_eviction_joins_label_save(self):
+        # An eviction seen while a label save is in flight joins it
+        # (one pending marker request at a time) and is relaunched once
+        # that save completes.
+        self._ctx.save_ckpt_on_eviction = True
+        manager, node = self._new_manager()
+        node.checkpoint_label_value = 100
+        manager._handle_pod_checkpoint(node)
+        cmd_ts = manager._eviction_save_ts
+        manager._relaunch_evicted_node.reset_mock()
+
+        evicted = Node(
+            NodeType.WORKER,
+            1,
+            NodeResource(4, 8192),
+            name="worker-1",
+            status=NodeStatus.RUNNING,
+        )
+        manager.get_job_nodes = lambda: {NodeType.WORKER: {1: evicted}}
+        evicted.is_evicted = True
+        manager.get_job_nodes = lambda: {NodeType.WORKER: {1: evicted}}
+        manager._process_event(NodeEvent(NodeEventType.MODIFIED, evicted))
+        self.assertEqual(manager._eviction_save_ts, cmd_ts)
+        self.assertIn("worker-1", manager._eviction_pending)
+        self.assertEqual(
+            parse_payload(self.kv.store.get(KV_CMD_KEY))["ts"], cmd_ts
+        )
+
+        self.kv.store[result_key(cmd_ts)] = build_result(
+            cmd_ts, STATUS_SAVED, "tracker flipped", step=9
+        )
+        self.assertTrue(
+            self._wait_condition(lambda: manager._relaunch_evicted_node.called)
+        )
+        # The eviction save opened the skip window (training slept).
+        self.assertTrue(manager._eviction_save_finished_at > 0)
+
+    def test_ignores_other_nodes_and_not_running_worker0(self):
+        manager, node = self._new_manager(node_status=NodeStatus.PENDING)
+        node.checkpoint_label_value = 100
+        manager._handle_pod_checkpoint(node)
+        self.assertEqual(self.kv.store, {})
+        self.assertEqual(manager._checkpoint_labels, {})
+
+        for node_type, node_id in (
+            (NodeType.WORKER, 2),
+            (NodeType.PS, 0),
+        ):
+            other = Node(
+                node_type,
+                node_id,
+                NodeResource(4, 8192),
+                name=f"{node_type}-{node_id}",
+                status=NodeStatus.RUNNING,
+            )
+            other.checkpoint_label_value = 100
+            manager._handle_pod_checkpoint(other)
+        self.assertEqual(self.kv.store, {})
+        self.assertEqual(manager._checkpoint_labels, {})
+
+        deleted = Node(
+            NodeType.WORKER,
+            0,
+            NodeResource(4, 8192),
+            name="worker-0",
+            status=NodeStatus.DELETED,
+        )
+        deleted.checkpoint_label_value = 100
+        manager._handle_pod_checkpoint(deleted)
+        self.assertEqual(self.kv.store, {})
+        self.assertEqual(manager._checkpoint_labels, {})
+
+    def test_process_event_routes_the_label(self):
+        # _process_event checks the label of every non-DELETED event
+        # before it goes on into the node state machine (the event is
+        # not short-circuited: worker-0 stays a regular RUNNING node).
+        manager, node = self._new_manager()
+        node.checkpoint_label_value = 100
+        manager._handle_pod_checkpoint = MagicMock()
+        try:
+            manager._process_event(NodeEvent(NodeEventType.MODIFIED, node))
+        except AttributeError:
+            # The __new__-built manager has no state machine behind
+            # the hook; only the routing is under test here.
+            pass
+        manager._handle_pod_checkpoint.assert_called_once_with(node)
+
+        node.checkpoint_label_value = None
+        manager._handle_pod_checkpoint.reset_mock()
+        try:
+            manager._process_event(NodeEvent(NodeEventType.MODIFIED, node))
+        except AttributeError:
+            pass
+        manager._handle_pod_checkpoint.assert_not_called()
+
+    def test_skipped_while_job_restarting(self):
+        manager, node = self._new_manager()
+        node.checkpoint_label_value = 100
+        self._djm.job_ctx = SimpleNamespace(
+            is_stopping=lambda: False,
+            is_restarting=lambda: True,
+        )
+        manager._handle_pod_checkpoint(node)
+        self.assertEqual(self.kv.store, {})
+        self.assertEqual(manager._checkpoint_labels, {})
+
+        # The request is honoured once the job is back to training
+        # and the next pod yaml (watch event or list re-sync) arrives.
+        self._djm.job_ctx = SimpleNamespace(
+            is_stopping=lambda: False,
+            is_restarting=lambda: False,
+        )
+        manager._handle_pod_checkpoint(node)
+        self.assertIsNotNone(parse_payload(self.kv.store.get(KV_CMD_KEY)))
+        self.assertTrue(self._wait_idle(manager))
+
+    def _saved_result(self, cmd_ts, step=7):
+        self.kv.store[result_key(cmd_ts)] = build_result(
+            cmd_ts, STATUS_SAVED, "tracker flipped", step=step
+        )
+
+    def _saved_label_patches(self, manager):
+        return manager._k8s_client.patch_labels_to_pod.call_args_list
+
+    def test_saved_label_is_set_after_the_save(self):
+        manager, node = self._new_manager()
+
+        # No checkpoint label: nothing is requested and nothing is
+        # acknowledged, even when some other save completes.
+        manager._handle_pod_checkpoint(node)
+        self.kv.store[result_key(1.0)] = build_result(
+            1.0, STATUS_SAVED, "unrelated"
+        )
+        self.assertEqual(manager._eviction_save_ts, 0.0)
+        self.assertEqual(self._saved_label_patches(manager), [])
+
+        node.checkpoint_label_value = 1761500000
+        manager._handle_pod_checkpoint(node)
+        cmd_ts = manager._eviction_save_ts
+        # Not before the agent reports the completed save.
+        self.assertEqual(self._saved_label_patches(manager), [])
+
+        self._saved_result(cmd_ts)
+        self.assertTrue(self._wait_idle(manager))
+        self.assertEqual(
+            self._saved_label_patches(manager),
+            [call("worker-0", {self._SAVED_LABEL_KEY: "1761500000"})],
+        )
+        self.assertEqual(
+            manager._checkpoint_labels_acknowledged,
+            {self._LABEL_KEY: {"worker-0": 1761500000}},
+        )
+
+        # The pod yaml re-read after the patch carries the unchanged
+        # checkpoint label: no new save and no second acknowledgement.
+        self.kv.store.clear()
+        manager._handle_pod_checkpoint(node)
+        self.assertNotIn(KV_CMD_KEY, self.kv.store)
+        self.assertEqual(len(self._saved_label_patches(manager)), 1)
+
+    def test_growth_in_flight_is_acknowledged_with_the_final_value(self):
+        manager, node = self._new_manager()
+        node.checkpoint_label_value = 100
+        manager._handle_pod_checkpoint(node)
+        cmd_ts = manager._eviction_save_ts
+        # The label grows again while the save is in flight.
+        node.checkpoint_label_value = 200
+        manager._handle_pod_checkpoint(node)
+        self.assertEqual(manager._eviction_save_ts, cmd_ts)
+
+        # The completed checkpoint covers the later value too: it is
+        # acknowledged once, with the value the platform sees now.
+        self._saved_result(cmd_ts)
+        self.assertTrue(self._wait_idle(manager))
+        self.assertEqual(
+            self._saved_label_patches(manager),
+            [call("worker-0", {self._SAVED_LABEL_KEY: "200"})],
+        )
+
+    def test_no_saved_label_unless_the_save_completed(self):
+        # A timed-out save (the agent never reported) is not
+        # acknowledged.
+        manager, node = self._new_manager()
+        node.checkpoint_label_value = 100
+        manager._handle_pod_checkpoint(node)
+        self.assertTrue(self._wait_idle(manager))
+        self.assertEqual(self._saved_label_patches(manager), [])
+
+        # Neither is a save the agent reported as failed.
+        self.kv.store.clear()
+        node.checkpoint_label_value = 200
+        manager._handle_pod_checkpoint(node)
+        self.kv.store[result_key(manager._eviction_save_ts)] = build_result(
+            manager._eviction_save_ts, STATUS_ERROR, "aborted"
+        )
+        self.assertTrue(self._wait_idle(manager))
+        self.assertEqual(self._saved_label_patches(manager), [])
+        self.assertEqual(manager._checkpoint_labels_acknowledged, {})
+
+    def test_eviction_alone_gets_no_saved_label(self):
+        self._ctx.save_ckpt_on_eviction = True
+        manager, node = self._new_manager()
+        evicted = Node(
+            NodeType.WORKER,
+            1,
+            NodeResource(4, 8192),
+            name="worker-1",
+            status=NodeStatus.RUNNING,
+        )
+        evicted.is_evicted = True
+        manager.get_job_nodes = lambda: {NodeType.WORKER: {1: evicted}}
+        manager._process_event(NodeEvent(NodeEventType.MODIFIED, evicted))
+        self._saved_result(manager._eviction_save_ts)
+        self.assertTrue(
+            self._wait_condition(lambda: manager._relaunch_evicted_node.called)
+        )
+        self.assertEqual(self._saved_label_patches(manager), [])
+
+    def test_eviction_joining_a_label_save_acknowledges_first(self):
+        # The checkpoint label requested the save and an eviction joins
+        # it: the platform gets its acknowledgement, and it is written
+        # before the relaunch (which may replace worker-0 itself).
+        self._ctx.save_ckpt_on_eviction = True
+        manager, node = self._new_manager()
+        node.checkpoint_label_value = 100
+        manager._handle_pod_checkpoint(node)
+        cmd_ts = manager._eviction_save_ts
+
+        evicted = Node(
+            NodeType.WORKER,
+            1,
+            NodeResource(4, 8192),
+            name="worker-1",
+            status=NodeStatus.RUNNING,
+        )
+        evicted.is_evicted = True
+        manager.get_job_nodes = lambda: {NodeType.WORKER: {1: evicted}}
+        manager._process_event(NodeEvent(NodeEventType.MODIFIED, evicted))
+        self.assertEqual(manager._eviction_save_ts, cmd_ts)
+
+        order = []
+        manager._k8s_client.patch_labels_to_pod.side_effect = (
+            lambda *a, **k: order.append("ack")
+        )
+        manager._relaunch_evicted_node.side_effect = (
+            lambda *a, **k: order.append("relaunch")
+        )
+        self._saved_result(cmd_ts)
+        self.assertTrue(
+            self._wait_condition(lambda: manager._relaunch_evicted_node.called)
+        )
+        self.assertEqual(order, ["ack", "relaunch"])
+        self.assertEqual(
+            self._saved_label_patches(manager)[0],
+            call("worker-0", {self._SAVED_LABEL_KEY: "100"}),
+        )
+
+    def test_relaunched_worker0_is_compared_from_zero(self):
+        # The checkpoint label record is per pod: a relaunched worker-0
+        # that receives the same timestamp is served too and gets its
+        # own acknowledgement on the new pod.
+        manager, node = self._new_manager()
+        node.checkpoint_label_value = 500
+        manager._handle_pod_checkpoint(node)
+        self._saved_result(manager._eviction_save_ts)
+        self.assertTrue(self._wait_idle(manager))
+
+        self.kv.store.clear()
+        new_node = Node(
+            NodeType.WORKER,
+            0,
+            NodeResource(4, 8192),
+            name="worker-0-relaunch",
+            status=NodeStatus.RUNNING,
+        )
+        new_node.checkpoint_label_value = 500
+        manager.get_job_nodes = lambda: {NodeType.WORKER: {0: new_node}}
+        manager._handle_pod_checkpoint(new_node)
+        cmd = parse_payload(self.kv.store.get(KV_CMD_KEY))
+        self.assertIsNotNone(cmd)
+        self.assertEqual(
+            cmd["reason"], "checkpoint-label:worker-0-relaunch=500"
+        )
+        self._saved_result(cmd["ts"])
+        self.assertTrue(self._wait_idle(manager))
+        self.assertEqual(
+            self._saved_label_patches(manager)[-1],
+            call("worker-0-relaunch", {self._SAVED_LABEL_KEY: "500"}),
+        )
+
+    def test_failed_saved_label_patch_is_retried(self):
+        manager, node = self._new_manager()
+        node.checkpoint_label_value = 100
+        manager._handle_pod_checkpoint(node)
+        manager._k8s_client.patch_labels_to_pod.side_effect = RuntimeError(
+            "api error"
+        )
+        self._saved_result(manager._eviction_save_ts)
+        self.assertTrue(self._wait_idle(manager))
+        self.assertEqual(manager._checkpoint_labels_acknowledged, {})
+
+        # The next completed save reports the still-unacknowledged
+        # value again.
+        manager._k8s_client.patch_labels_to_pod.side_effect = None
+        self.kv.store.clear()
+        node.checkpoint_label_value = 300
+        manager._handle_pod_checkpoint(node)
+        self._saved_result(manager._eviction_save_ts)
+        self.assertTrue(self._wait_idle(manager))
+        self.assertEqual(
+            self._saved_label_patches(manager)[-1],
+            call("worker-0", {self._SAVED_LABEL_KEY: "300"}),
+        )
+
+    def test_no_saved_label_without_the_saved_label_key(self):
+        self._ctx.checkpoint_saved_pod_label_key = ""
+        manager, node = self._new_manager()
+        node.checkpoint_label_value = 100
+        manager._handle_pod_checkpoint(node)
+        self._saved_result(manager._eviction_save_ts)
+        self.assertTrue(self._wait_idle(manager))
+        self.assertEqual(self._saved_label_patches(manager), [])
+        # The label-triggered save itself still happened.
+        self.assertEqual(
+            manager._checkpoint_labels, {self._LABEL_KEY: {"worker-0": 100}}
+        )

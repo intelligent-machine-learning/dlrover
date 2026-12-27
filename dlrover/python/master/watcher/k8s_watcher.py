@@ -215,6 +215,16 @@ def _convert_pod_yaml_to_node(pod):
             f"{eviction_label_key}={labels.get(eviction_label_key)}."
         )
 
+    checkpoint_label_key = _dlrover_context.checkpoint_pod_label_key
+    if checkpoint_label_key and labels is not None:
+        # The pod yaml is re-read on every watch event and periodic
+        # list re-sync; carry the integer value of the checkpoint label
+        # (0 when the label is absent) for the job manager, which saves
+        # a checkpoint when the value on the worker-0 pod grows.
+        node.checkpoint_label_value = _parse_checkpoint_label_value(
+            checkpoint_label_key, labels.get(checkpoint_label_key), pod_name
+        )
+
     logger.debug(
         f"convert yaml to node: {node} "
         f"type {pod_type}, id {pod_id}, name {pod_name}, "
@@ -227,6 +237,20 @@ def _convert_pod_yaml_to_node(pod):
     )
 
     return node
+
+
+def _parse_checkpoint_label_value(label_key, label_value, pod_name):
+    """Parse the checkpoint label as an integer; 0 when absent."""
+    if label_value is None:
+        return 0
+    try:
+        return int(label_value)
+    except (TypeError, ValueError):
+        logger.warning(
+            f"Node {pod_name} has a non-integer checkpoint label "
+            f"{label_key}={label_value!r}; treat it as 0."
+        )
+        return 0
 
 
 def _convert_pod_event_to_node_event(event):

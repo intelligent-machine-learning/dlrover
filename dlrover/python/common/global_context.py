@@ -177,6 +177,17 @@ class Context(Singleton):
         # The checkpoint save directory where the urgent-save marker is
         # written for eviction-triggered saves.
         self.urgent_save_dir = ""
+        # Save a checkpoint when the checkpoint label on the worker-0
+        # pod grows. The job launcher (dlrover-addon) enables this by
+        # default; the label value is an integer and an empty label key
+        # disables the label detection in the pod watcher.
+        self.save_ckpt_on_label = False
+        self.checkpoint_pod_label_key = ""
+        # Pod label the master sets on the worker-0 pod once the save
+        # requested through the checkpoint label has completed, with
+        # the same value as the triggering checkpoint label. Empty = no
+        # acknowledgement label.
+        self.checkpoint_saved_pod_label_key = ""
 
     def set_params_from_brain(self):
         self.train_speed_record_num = self.get_param_value_from_brain(

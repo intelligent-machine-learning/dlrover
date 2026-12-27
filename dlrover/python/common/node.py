@@ -14,7 +14,7 @@
 import copy
 import time
 from datetime import datetime
-from typing import Tuple
+from typing import Optional, Tuple
 
 from dlrover.python.common.comm import ParallelConfig
 from dlrover.python.common.constants import (
@@ -240,6 +240,11 @@ class Node(object):
         # detected by the node watcher. It does not participate in the
         # node state machine.
         self.is_evicted = False
+        # Value of the configured checkpoint label on the pod, parsed
+        # as an integer by the node watcher (0 when the label is
+        # absent). None when no checkpoint label is configured. It does
+        # not participate in the node state machine.
+        self.checkpoint_label_value: Optional[int] = None
 
     def exited(self):
         return self.status in [
@@ -312,6 +317,7 @@ class Node(object):
         new_node.init_time = time.time()
         new_node.reported_status = ("", 0)
         new_node.is_evicted = False
+        new_node.checkpoint_label_value = None
 
         return new_node
 

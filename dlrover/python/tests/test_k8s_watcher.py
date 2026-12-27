@@ -391,6 +391,59 @@ class PodWatcherTest(unittest.TestCase):
         event = {"object": None, "type": None}
         self.assertIsNone(_convert_pod_event_to_node_event(event))
 
+    def test_convert_pod_with_checkpoint_label(self):
+        # The checkpoint label is configurable via the dlrover context
+        # (empty key = detection disabled); there is no built-in label.
+        ctx = Context.singleton_instance()
+        saved = ctx.checkpoint_pod_label_key
+        pod_list_dict = json.loads(json.dumps(self.pod_list_dict))
+        labels = pod_list_dict["items"][1]["metadata"]["labels"]
+
+        # Disabled: the converted node carries no label value.
+        ctx.checkpoint_pod_label_key = ""
+        try:
+            pod_list = self.api_client._ApiClient__deserialize(
+                pod_list_dict, "V1PodList"
+            )
+            worker0 = _convert_pod_yaml_to_node(pod_list.items[1])
+            self.assertIsNone(worker0.checkpoint_label_value)
+        finally:
+            ctx.checkpoint_pod_label_key = saved
+
+        try:
+            ctx.checkpoint_pod_label_key = "kubemaker.alipay.com/checkpoint"
+
+            # Absent label: the value is 0.
+            pod_list = self.api_client._ApiClient__deserialize(
+                pod_list_dict, "V1PodList"
+            )
+            worker0 = _convert_pod_yaml_to_node(pod_list.items[1])
+            self.assertEqual(worker0.checkpoint_label_value, 0)
+
+            # A timestamp label is parsed as an integer.
+            labels["kubemaker.alipay.com/checkpoint"] = "1761500000"
+            pod_list = self.api_client._ApiClient__deserialize(
+                pod_list_dict, "V1PodList"
+            )
+            worker0 = _convert_pod_yaml_to_node(pod_list.items[1])
+            self.assertEqual(worker0.checkpoint_label_value, 1761500000)
+
+            # A non-integer value counts as 0 instead of failing the
+            # conversion (which would break the watch stream).
+            labels["kubemaker.alipay.com/checkpoint"] = "tomorrow"
+            pod_list = self.api_client._ApiClient__deserialize(
+                pod_list_dict, "V1PodList"
+            )
+            worker0 = _convert_pod_yaml_to_node(pod_list.items[1])
+            self.assertEqual(worker0.checkpoint_label_value, 0)
+
+            # Every pod is read; the job manager picks worker-0.
+            worker2 = _convert_pod_yaml_to_node(pod_list.items[3])
+            self.assertEqual(worker2.checkpoint_label_value, 0)
+        finally:
+            ctx.checkpoint_pod_label_key = saved
+
+    def test_convert_pod_event_to_node_event_none(self):
         labels = _mock_pod_labels()
         pod = create_pod(labels)
         pod.kind = "Dummy"
