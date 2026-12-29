@@ -13,7 +13,9 @@
 
 import pickle
 import socket
+import sys
 import unittest
+from unittest import mock
 
 import dlrover.python.util.common_util as cu
 import dlrover.python.util.dlrover_pickle as dlrover_pickle
@@ -104,6 +106,15 @@ class CommonUtilTest(unittest.TestCase):
 
         with self.assertRaises(pickle.UnpicklingError):
             dlrover_pickle.loads(_stack_global_payload("os", "system", b"id"))
+
+    def test_dlrover_pickle_rejects_unimported_whitelisted_module(self):
+        # A whitelisted pair whose module is not imported must be rejected
+        # rather than resolved through some other lookup.
+        pickled = pickle.dumps(KeyValuePair("foo", b"bar"))
+        with mock.patch.dict(sys.modules):
+            sys.modules.pop(comm_module.__name__)
+            with self.assertRaises(pickle.UnpicklingError):
+                dlrover_pickle.loads(pickled)
 
     def test_dlrover_pickle_roundtrip_comm_messages(self):
         for name in sorted(n for (_m, n) in dlrover_pickle.whitelist):
