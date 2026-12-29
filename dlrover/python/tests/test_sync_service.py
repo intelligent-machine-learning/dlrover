@@ -12,8 +12,10 @@
 # limitations under the License.
 
 import unittest
+from unittest import mock
 
 from dlrover.python.common.constants import NodeStatus, NodeType
+from dlrover.python.common.node import Node
 from dlrover.python.master.elastic_training.sync_service import SyncService
 from dlrover.python.master.monitor.perf_monitor import PerfMonitor
 from dlrover.python.master.node.dist_job_manager import create_job_manager
@@ -56,6 +58,44 @@ class SyncServiceTest(unittest.TestCase):
             sync_service.join_sync(sync_name, node.type, node.id)
         finished = sync_service.sync_finished(sync_name)
         self.assertTrue(finished)
+
+    @mock.patch("threading.Thread.start")
+    def test_sync_timeout_workers(self, _start):
+        manager = mock.Mock()
+        manager.get_running_workers.return_value = [
+            Node(NodeType.WORKER, i) for i in range(3)
+        ] + [Node(NodeType.CHIEF, 0)]
+        service = SyncService(manager)
+        for name in ("sync-1", "sync-2"):
+            service.join_sync(name, NodeType.WORKER, 0)
+            service._sync_start_time[name] = 0
+        service.join_sync("active", NodeType.WORKER, 0)
+
+        with mock.patch("time.sleep", side_effect=StopIteration):
+            with self.assertRaises(StopIteration):
+                service.delete_sync_timeout_worker()
+
+        self.assertCountEqual(
+            manager.remove_worker.call_args_list, [mock.call(1), mock.call(2)]
+        )
+        self.assertTrue(service.sync_finished("sync-1"))
+        self.assertTrue(service.sync_finished("sync-2"))
+        self.assertFalse(service.sync_finished("active"))
+        self.assertEqual(set(service._sync_start_time), {"active"})
+
+    @mock.patch("threading.Thread.start")
+    def test_sync_worker_exit_before_timeout(self, _start):
+        manager = mock.Mock()
+        manager.get_running_workers.return_value = [
+            Node(NodeType.WORKER, i) for i in range(3)
+        ]
+        service = SyncService(manager)
+        service.join_sync("sync", NodeType.WORKER, 0)
+        service.remove_exited_worker_sync(NodeType.WORKER, 1)
+        self.assertFalse(service.sync_finished("sync"))
+        service.remove_exited_worker_sync(NodeType.WORKER, 2)
+        self.assertTrue(service.sync_finished("sync"))
+        self.assertNotIn("sync", service._sync_start_time)
 
     def test_barrier(self):
         mock_k8s_client()
