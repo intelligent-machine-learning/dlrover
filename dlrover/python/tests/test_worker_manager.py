@@ -20,6 +20,7 @@ from dlrover.python.common.constants import (
     DistributionStrategy,
     NodeEventType,
     NodeExitReason,
+    NodeResourceLimit,
     NodeStatus,
     NodeType,
     PlatformType,
@@ -170,6 +171,20 @@ class WorkerManagerTest(unittest.TestCase):
 
         plan = worker_manager.reduce_pending_node_resource()
         self.assertTrue(plan.empty())
+
+    def test_pending_worker_at_resource_limits_is_not_relaunched(self):
+        node = self.job_context.get_mutable_worker_nodes()[0]
+        node.status = NodeStatus.PENDING
+        node.create_time = datetime.now() - timedelta(days=1)
+        node.config_resource.cpu = NodeResourceLimit.MIN_CPU_CORES
+        node.config_resource.memory = NodeResourceLimit.MIN_MEMORY
+        self.job_context.update_job_node(node)
+
+        plan = self._worker_manager.reduce_pending_node_resource()
+
+        self.assertTrue(plan.empty())
+        workers = self.job_context.get_mutable_worker_nodes()
+        self.assertTrue(workers[0].relaunchable)
 
     def test_pending_without_workers(self):
         worker_manager = WorkerManager(
