@@ -108,6 +108,15 @@ class ArgsTest(unittest.TestCase):
         parsed_args = parse_master_args(original_args)
         self.assertEqual(parsed_args.xpu_type, "mthreads")
 
+        original_args = [
+            "--job_name",
+            "test",
+            "--xpu_type",
+            "iluvatar",
+        ]
+        parsed_args = parse_master_args(original_args)
+        self.assertEqual(parsed_args.xpu_type, "iluvatar")
+
         # test print
         print_args(parsed_args, groups=[["optimizer", "loss"]])
 

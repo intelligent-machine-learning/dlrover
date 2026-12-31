@@ -119,7 +119,7 @@ def _build_master_args_parser():
         "--xpu_type",
         default="nvidia",
         type=str,
-        help="The type of XPU, should be 'nvidia' or 'ascend'",
+        help="The type of XPU, e.g. 'nvidia', 'ascend' or 'iluvatar'",
     )
     parser.add_argument(
         "--task_process_timeout",

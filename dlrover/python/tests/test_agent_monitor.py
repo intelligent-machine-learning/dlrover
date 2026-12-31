@@ -136,6 +136,32 @@ class ResourceMonitorTest(unittest.TestCase):
                 self.assertTrue(resource_monitor._total_cpu >= 0.0)
                 self.assertTrue(resource_monitor._gpu_stats == gpu_stats)
 
+    def test_resource_monitor_report_resource_iluvatar_gpu(self):
+        gpu_stats: list[GPUStats] = [
+            GPUStats(
+                index=0,
+                total_memory_mb=32768,
+                used_memory_mb=1024,
+                gpu_utilization=12.0,
+            )
+        ]
+        mock_env = {
+            NodeEnv.DLROVER_MASTER_ADDR: self.addr,
+            NodeEnv.MONITOR_ENABLED: "true",
+        }
+
+        with patch.dict("os.environ", mock_env):
+            with patch(
+                "dlrover.python.elastic_agent.monitor.resource.get_iluvatargpu_stats",
+                return_value=gpu_stats,
+            ):
+                ResourceMonitor._instance = None
+                resource_monitor = ResourceMonitor.singleton_instance(
+                    Accelerators.ILUVATAR_GPU
+                )
+                resource_monitor.report_resource()
+                self.assertTrue(resource_monitor._gpu_stats == gpu_stats)
+
     def test_training_reporter(self):
         TF_CONFIG = {
             "cluster": {

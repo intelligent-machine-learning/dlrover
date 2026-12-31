@@ -307,6 +307,27 @@ class MasterMainXpuTypeTest(unittest.TestCase):
 
         self.assertEqual(mock_job_args.xpu_type, Accelerators.MTHREADS_GPU)
 
+    @patch("dlrover.python.master.main._dlrover_context")
+    @patch("dlrover.python.master.main.new_job_args")
+    @patch("dlrover.python.master.dist_master.DistributedJobMaster")
+    @patch("dlrover.python.master.main.update_context")
+    def test_run_with_iluvatar_xpu_type(
+        self, mock_update, mock_master, mock_new_job_args, mock_context
+    ):
+        from dlrover.python.master.main import run
+
+        mock_job_args = MagicMock()
+        mock_new_job_args.return_value = mock_job_args
+        mock_master_instance = MagicMock()
+        mock_master.return_value = mock_master_instance
+        mock_master_instance.run.return_value = 0
+
+        self.mock_args.xpu_type = "iluvatar"
+        run(self.mock_args)
+
+        self.assertEqual(mock_job_args.xpu_type, Accelerators.ILUVATAR_GPU)
+        self.assertEqual(Accelerators.ILUVATAR_GPU, "iluvatar.com/gpu")
+
 
 if __name__ == "__main__":
     unittest.main()
